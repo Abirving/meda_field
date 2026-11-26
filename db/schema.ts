@@ -18,6 +18,12 @@ export const sessions = sqliteTable('sessions', {
   tokenHash: text('token_hash').notNull().unique(), expiresAt: integer('expires_at').notNull(),
   createdAt: integer('created_at').notNull(),
 }, t => [index('sessions_user').on(t.userId), index('sessions_expiry').on(t.expiresAt)]);
+export const passwordResets = sqliteTable('password_resets', {
+  id: text('id').primaryKey(), space: text('space').notNull().references(() => spaces.id),
+  userId: text('user_id').notNull().references(() => users.id),
+  tokenHash: text('token_hash').notNull().unique(), expiresAt: integer('expires_at').notNull(),
+  usedAt: integer('used_at'), createdAt: integer('created_at').notNull(),
+}, t => [index('password_resets_user').on(t.userId)]);
 export const savedFields = sqliteTable('saved_fields', {
   id: text('id').primaryKey(), space: text('space').notNull(),
   userId: text('user_id').notNull().references(() => users.id),
@@ -42,6 +48,7 @@ export const fields = sqliteTable('fields', {
   amenities: text('amenities').notNull(), rating: text('rating').notNull(), reviews: integer('reviews').notNull(),
   art: integer('art').notNull(), verified: integer('verified').notNull().default(1), active: integer('active').notNull().default(1),
   approvalStatus: text('approval_status').notNull().default('pending_approval'), reviewNote: text('review_note'),
+  imageUrl: text('image_url'), listingType: text('listing_type').notNull().default('claimed'),
 });
 export const bookings = sqliteTable('bookings', {
   id: text('id').primaryKey(), space: text('space').notNull(), userId: text('user_id').notNull().references(() => users.id),

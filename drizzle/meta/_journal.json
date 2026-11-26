@@ -29,6 +29,20 @@
       "when": 1795682607213,
       "tag": "0003_massive_princess_powerful",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1795689631216,
+      "tag": "0004_short_sasquatch",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1795699748548,
+      "tag": "0005_flippant_wild_pack",
+      "breakpoints": true
     }
   ]
 }

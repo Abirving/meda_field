@@ -5,7 +5,7 @@ import { AppError, SPACE, randomToken, type Person } from '../../../lib/domain.t
 import { parseCookies, readSignedToken, signSessionToken, sessionCookie, clearedSessionCookie, sessionSecret, SESSION_COOKIE, OAUTH_COOKIE, oauthCookie, clearedOauthCookie, randomVerifier, codeChallenge, signOAuthState, verifyOAuthState } from '../../../lib/auth.ts';
 
 export const dynamic='force-dynamic';
-type Env={DB?:D1Database;TURFPASS_MODE?:string;SESSION_SECRET?:string;ADMIN_BOOTSTRAP_SECRET?:string;GOOGLE_CLIENT_ID?:string;GOOGLE_CLIENT_SECRET?:string};
+type Env={DB?:D1Database;TURFPASS_MODE?:string;SESSION_SECRET?:string;ADMIN_BOOTSTRAP_SECRET?:string;GOOGLE_CLIENT_ID?:string;GOOGLE_CLIENT_SECRET?:string;RESEND_API_KEY?:string;RESEND_FROM?:string};
 const json=(body:unknown,status=200,headers:Record<string,string>={})=>Response.json(body,{status,headers:{'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',...headers}});
 async function handle(request:Request) {
   try {
@@ -110,6 +110,9 @@ async function handle(request:Request) {
       return new Response(null,{status:302,headers});
     }
     if(!get&&route==='auth/complete-profile')return json(await service.completeProfile(body));
+    // Password reset is rate-limited and never reveals whether an account exists.
+    if(!get&&route==='auth/forgot-password'){ await service.rateLimit('forgot',ip,5,3600000); return json(await service.requestPasswordReset(body,runtime,url.origin)); }
+    if(!get&&route==='auth/reset-password'){ await service.rateLimit('reset',ip,10,3600000); return json(await service.resetPassword(body)); }
 
     // ---- public browsing ----
     if(get&&route==='bootstrap')return json(await service.bootstrap());
@@ -151,7 +154,9 @@ async function handle(request:Request) {
     if(get&&route==='admin')return json(await service.adminDashboard());
     if(!get&&route==='admin/commission')return json(await service.setCommission(body));
     if(!get&&route==='admin/staff')return json(await service.createStaff(body),201);
+    if(!get&&parts[0]==='admin'&&parts[1]==='fields'&&parts[3]==='operator')return json(await service.assignOperator(parts[2],body));
     if(!get&&parts[0]==='admin'&&parts[1]==='fields')return json(await service.reviewPitch(parts[2],body));
+    if(!get&&parts[0]==='admin'&&parts[1]==='users'&&parts[3]==='reset')return json(await service.adminResetLink(parts[2],url.origin));
     if(!get&&parts[0]==='admin'&&parts[1]==='users')return json(await service.setUserStatus(parts[2],body));
     if(!get&&parts[0]==='admin'&&parts[1]==='disputes')return json(await service.resolveDispute(parts[2],body));
 

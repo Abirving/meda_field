@@ -77,3 +77,63 @@ test('Google sign-in is refused for owners, operators, and admins',async()=>{con
 test('an existing player account links to Google without creating a duplicate',async()=>{const {s}=await setup();const p=await player(s);const res=await s.googlePlayer({sub:'g-link',email:'player1@meda.test',name:'Player One'});assert.equal(res.user.id,p.id);assert.equal(res.needsProfile,false);assert.equal((await s.all('SELECT * FROM users WHERE space=?',s.space)).length,1);assert.equal((await s.one<any>('SELECT google_sub FROM users WHERE id=?',p.id)).google_sub,'g-link');});
 
 test('profile completion validates the Ethiopian phone and enforces per-space uniqueness',async()=>{const {s}=await setup();await player(s);const g=await s.googlePlayer({sub:'g-2',email:'g2@meda.test',name:'G Two'});s.actingUserId=g.user.id;await fails(()=>s.completeProfile({name:'G Two',phone:'123'}),400);await fails(()=>s.completeProfile({name:'G Two',phone:'0911000001'}),409);const done=await s.completeProfile({name:'G Two',phone:'0911000002'});assert.equal(done.user.profile_completed,1);assert.equal((await s.one<any>('SELECT password_hash FROM users WHERE id=?',g.user.id)).password_hash,null);});
+
+test('owner pitch photos are validated and saved, and directory venues stay public',async()=>{const {s}=await setup();const o=await owner(s);const field=await makePitch(s,{image_url:'https://cdn.example.com/pitch.jpg'});const a=await admin(s);await s.reviewPitch(field.id,{action:'approve'});assert.equal((await s.field(field.id)).image_url,'https://cdn.example.com/pitch.jpg');assert.equal((await s.bootstrap()).fields[0].image_url,'https://cdn.example.com/pitch.jpg');await act(s,o);await fails(()=>s.editField(field.id,{name:'Bole Victory Turf',description:'A well kept five-a-side pitch with bright floodlights.',price:800,peak_price:1200,image_url:'not-a-link'}),400);await s.editField(field.id,{name:'Bole Victory Turf',description:'A well kept five-a-side pitch with bright floodlights.',price:800,peak_price:1200,image_url:''});assert.equal((await s.field(field.id)).image_url,null);await s.statement("INSERT INTO fields (id,space,owner_id,name,subcity,woreda,sport,operator_id,address,description,format,price,peak_price,peak_start,opens,closes,amenities,rating,reviews,art,verified,active,approval_status,listing_type) VALUES ('22-golagul',?,?,'22 Golagul','Bole','04','FOOTBALL',NULL,'Golagul','A neighbourhood five-a-side pitch in Golagul, Bole Woreda 04.','5-a-side',500,700,17,6,23,'Floodlights','0.0',0,2,1,1,'active','directory')",s.space,a.id).run();const boot=await s.bootstrap();assert.equal(boot.fields.find(f=>f.id==='22-golagul')?.listing_type,'directory');assert.equal(boot.fields.length,2);});
+
+test('forgot-password stores a hashed one-time token without revealing whether an account exists',async()=>{const {s}=await setup();await player(s);const unknown=await s.requestPasswordReset({identifier:'nobody@meda.test'},{},'https://x.test');const known=await s.requestPasswordReset({identifier:'player1@meda.test'},{},'https://x.test');assert.deepEqual(unknown,known);assert.equal((await s.all('SELECT * FROM password_resets')).length,1);const row=await s.one<any>('SELECT * FROM password_resets');assert.equal(row.used_at,null);assert.equal(row.expires_at,NOW+30*60*1000);assert.ok(String(row.token_hash).length>=40);assert.notEqual(row.token_hash,'player1@meda.test');});
+
+test('admin reset link sets a new password once, expires after thirty minutes, and revokes sessions',async()=>{const {s}=await setup();const p=await player(s);const session=await s.createSession(p.id);await admin(s);const {link}=await s.adminResetLink(p.id,'https://x.test');assert.match(link,/\/reset-password\?token=/);const token=new URL(link).searchParams.get('token')!;await fails(()=>s.resetPassword({token,password:'short'}),400);await s.resetPassword({token,password:'brandnewpass'});assert.equal(await s.sessionUser(session),null);assert.equal((await s.one<any>('SELECT used_at FROM password_resets')).used_at,NOW);assert.equal((await s.login({identifier:'player1@meda.test',password:'brandnewpass'})).id,p.id);await fails(()=>s.login({identifier:'player1@meda.test',password:'supersecret'}),401);await fails(()=>s.resetPassword({token,password:'anotherpass1'}),400);const fresh=(await s.adminResetLink(p.id,'https://x.test')).link;s.now+=30*60*1000;s.actingUserId=null;await fails(()=>s.resetPassword({token:new URL(fresh).searchParams.get('token')!,password:'anotherpass1'}),400);});
+
+test('scheduled maintenance releases expired holds, closes past games, and prunes stale rows',async()=>{
+  const {s}=await setup();
+  const field=await livePitch(s);
+  const p=await player(s);
+  const hold=await s.holdSlot(request(field.id,{hour:8}));
+  const attended=(await book(s,field.id,{hour:9.25})).booking;
+  const missed=(await book(s,field.id,{hour:10.5})).booking;
+  await s.statement("UPDATE bookings SET status='checked_in',checked_at=? WHERE id=?",NOW,attended.id).run();
+  const live=await s.createSession(p.id);
+  await s.statement('INSERT INTO sessions (id,space,user_id,token_hash,expires_at,created_at) VALUES (?,?,?,?,?,?)','sess-old',s.space,p.id,'hash-old',NOW-1000,NOW).run();
+  await s.statement('INSERT INTO password_resets (id,space,user_id,token_hash,expires_at,used_at,created_at) VALUES (?,?,?,?,?,?,?)','pr-expired',s.space,p.id,'h1',NOW-1000,null,NOW).run();
+  await s.statement('INSERT INTO password_resets (id,space,user_id,token_hash,expires_at,used_at,created_at) VALUES (?,?,?,?,?,?,?)','pr-used',s.space,p.id,'h2',NOW+100000,NOW,NOW).run();
+  await s.statement('INSERT INTO password_resets (id,space,user_id,token_hash,expires_at,used_at,created_at) VALUES (?,?,?,?,?,?,?)','pr-live',s.space,p.id,'h3',NOW+10*24*60*60*1000,null,NOW).run();
+  await s.statement('INSERT INTO rate_limits (bucket,key,count,expires_at) VALUES (?,?,?,?)','login','1.1.1.1',1,NOW-1000).run();
+  // Advance past every kickoff + 75-minute play window.
+  s.now=Date.parse('2026-10-27T18:00:00+03:00');
+  const result=await s.runScheduledMaintenance();
+  assert.deepEqual(result,{holds:1,completed:1,noShow:1});
+  assert.equal((await s.all("SELECT * FROM slot_locks WHERE kind='hold'")).length,0);
+  assert.equal(await s.one('SELECT id FROM slot_locks WHERE id=?',hold.hold.id),null);
+  assert.equal((await s.booking(attended.id)).status,'completed');
+  assert.equal((await s.booking(missed.id)).status,'no_show');
+  assert.equal((await s.all('SELECT * FROM sessions')).length,1);
+  assert.ok(await s.sessionUser(live));
+  assert.deepEqual((await s.all<{id:string}>('SELECT id FROM password_resets')).map(r=>r.id),['pr-live']);
+  assert.equal((await s.all('SELECT * FROM rate_limits')).length,0);
+  // A second sweep finds nothing left to clean.
+  assert.deepEqual(await s.runScheduledMaintenance(),{holds:0,completed:0,noShow:0});
+});
+
+test('admins create operators and assign them to pitches so gate staff can check players in',async()=>{
+  const {s}=await setup();
+  const field=await livePitch(s);
+  await adminUser(s);
+  const op=await s.createStaff({name:'Gate Op',email:'op@meda.test',phone:'0941000000',password:'opsecret123',role:'operator'});
+  assert.equal(op.role,'operator');
+  await fails(()=>s.assignOperator(field.id,{operator_id:'nobody'}),400);
+  await s.assignOperator(field.id,{operator_id:op.id});
+  assert.equal((await s.field(field.id)).operator_id,op.id);
+  // The assigned operator can validate a booking at that gate.
+  const p=await player(s,1);
+  const b=(await book(s,field.id,{hour:8})).booking;
+  s.actingUserId=op.id;
+  s.now=kickoff(b.date,b.hour);
+  assert.equal((await s.checkIn({token:b.token,field_id:field.id})).booking.status,'checked_in');
+  // A player account is not a valid operator, and only admins may assign.
+  await adminUser(s);
+  await fails(()=>s.assignOperator(field.id,{operator_id:p.id}),400);
+  await s.assignOperator(field.id,{operator_id:''});
+  assert.equal((await s.field(field.id)).operator_id,null);
+  s.actingUserId=p.id;
+  await fails(()=>s.assignOperator(field.id,{operator_id:op.id}),403);
+});

@@ -1,13 +1,24 @@
-import { AppError, id, sha256, addisDate, datePlus, kickoff, validateSlot, normalizePhone, cleanText, csvCell, slotHours, timeLabel, SPACE, type Person, type Pitch, type Booking, type Slot } from './domain.ts';
+import { AppError, id, sha256, randomToken, addisDate, datePlus, kickoff, validateSlot, normalizePhone, cleanText, csvCell, slotHours, timeLabel, SPACE, type Person, type Pitch, type Booking, type Slot } from './domain.ts';
 import { hashPassword, verifyPassword, newSessionToken, SESSION_TTL_MS } from './auth.ts';
 import { seed } from './seed.ts';
 
 type Row=Record<string,any>;
 type UserRow=Person&{password_hash?:string|null};
-type Env={SESSION_SECRET?:string;ADMIN_BOOTSTRAP_SECRET?:string};
+type Env={SESSION_SECRET?:string;ADMIN_BOOTSTRAP_SECRET?:string;RESEND_API_KEY?:string;RESEND_FROM?:string};
 const ROLE_VALUES=['player','owner','operator','admin'] as const;
 const FORMATS=['5-a-side','7-a-side','Basketball'];
 const EMAIL=/^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const IMAGE_URL=/^https?:\/\/[^\s]+$/i;
+/** One-time password reset links stay valid for thirty minutes. */
+const RESET_TTL_MS=30*60*1000;
+/** Owners may attach a photo; a blank value simply falls back to illustrated art in the UI. */
+function safeImageUrl(input:unknown):string|null {
+  if(input===undefined||input===null)return null;
+  const value=String(input).trim();
+  if(!value)return null;
+  if(value.length>500||!IMAGE_URL.test(value))throw new AppError(400,'Enter a valid image link starting with http:// or https://.');
+  return value;
+}
 const BOOKING_SELECT='SELECT b.*,f.name AS field_name,f.subcity,f.art,f.format,u.name AS player_name,u.phone,d.status AS dispute_status FROM bookings b JOIN fields f ON f.id=b.field_id JOIN users u ON u.id=b.user_id LEFT JOIN disputes d ON d.booking_id=b.id ';
 export class TurfService {
   db:D1Database; space:string; now:number; actingUserId:string|null=null;
@@ -41,15 +52,75 @@ export class TurfService {
     await this.audit(name,'registered',`New ${role} account`);
     return this.publicUser((await this.one<Person>('SELECT * FROM users WHERE id=?',uid))!);
   }
+  /** Resolves a login identifier (email or Ethiopian phone) to a stored user row. */
+  private async findByIdentifier(identifier:string) {
+    let user=await this.one<UserRow>('SELECT * FROM users WHERE space=? AND email=?',this.space,identifier);
+    if(!user){ try { user=await this.one<UserRow>('SELECT * FROM users WHERE space=? AND phone=?',this.space,normalizePhone(identifier)); } catch { user=null; } }
+    return user;
+  }
   async login(body:Row) {
     const identifier=String(body.identifier??'').trim().toLowerCase();
     if(!identifier) throw new AppError(400,'Enter your email or phone.');
-    let user=await this.one<UserRow>('SELECT * FROM users WHERE space=? AND email=?',this.space,identifier);
-    if(!user){ try { user=await this.one<UserRow>('SELECT * FROM users WHERE space=? AND phone=?',this.space,normalizePhone(identifier)); } catch { user=null; } }
+    const user=await this.findByIdentifier(identifier);
     if(!user?.password_hash||!await verifyPassword(String(body.password??''),user.password_hash)) throw new AppError(401,'Those credentials did not match.');
     if(user.status==='suspended') throw new AppError(403,'This account is suspended.');
     await this.audit(user.name,'signed_in','Password login');
     return this.publicUser(user);
+  }
+  /** Emails a reset link through Resend when configured; returns false (quietly) otherwise. */
+  private async sendResetEmail(env:Env,to:string,link:string) {
+    const key=String(env.RESEND_API_KEY??'').trim();
+    if(!key)return false;
+    const from=String(env.RESEND_FROM??'').trim()||'Meda Pass <onboarding@resend.dev>';
+    try {
+      const response=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({from,to:[to],subject:'Reset your Meda Pass password',html:`<p>Use the link below to choose a new password. It stays valid for 30 minutes and works once.</p><p><a href="${link}">Reset my password</a></p><p>If you did not ask for this, you can ignore this email.</p>`})});
+      return response.ok;
+    } catch { return false; }
+  }
+  /**
+   * Starts a password reset. The response is deliberately identical whether or
+   * not the identifier matches an account, so this endpoint cannot be used to
+   * enumerate registered emails or phone numbers.
+   */
+  async requestPasswordReset(body:Row,env:Env,origin:string) {
+    const identifier=String(body.identifier??'').trim().toLowerCase();
+    if(!identifier) throw new AppError(400,'Enter your email or phone.');
+    const user=await this.findByIdentifier(identifier);
+    if(user?.email) {
+      const token=randomToken(32);
+      await this.statement('INSERT INTO password_resets (id,space,user_id,token_hash,expires_at,created_at) VALUES (?,?,?,?,?,?)',id(),this.space,user.id,await sha256(token),this.now+RESET_TTL_MS,this.now).run();
+      await this.audit(user.name,'password_reset_requested','Reset link requested');
+      await this.sendResetEmail(env,user.email,`${origin}/reset-password?token=${token}`);
+    }
+    return {ok:true,message:'If an account matches, a reset link is on its way.'};
+  }
+  /** Redeems a one-time reset token: sets the new password and signs the user out everywhere. */
+  async resetPassword(body:Row) {
+    const token=String(body.token??'').trim();
+    if(!token) throw new AppError(400,'This reset link is incomplete. Request a new one.');
+    if(typeof body.password!=='string'||body.password.length<8||body.password.length>200) throw new AppError(400,'Passwords must be at least 8 characters.');
+    const reset=await this.one<{id:string;user_id:string;expires_at:number;used_at:number|null}>('SELECT * FROM password_resets WHERE space=? AND token_hash=?',this.space,await sha256(token));
+    if(!reset||reset.used_at) throw new AppError(400,'This reset link is no longer valid. Request a new one.');
+    if(reset.expires_at<=this.now) throw new AppError(400,'This reset link has expired. Request a new one.');
+    const user=await this.one<Person>('SELECT * FROM users WHERE id=? AND space=?',reset.user_id,this.space);
+    if(!user) throw new AppError(404,'Account not found.');
+    await this.db.batch([
+      this.statement('UPDATE password_resets SET used_at=? WHERE id=? AND used_at IS NULL',this.now,reset.id),
+      this.statement('UPDATE users SET password_hash=? WHERE id=?',await hashPassword(body.password),user.id),
+      this.statement('DELETE FROM sessions WHERE user_id=?',user.id),
+      this.audit(user.name,'password_reset','Password changed via reset link'),
+    ]);
+    return {ok:true};
+  }
+  /** Admin-only: mints a one-time reset link for a user while email delivery is not yet connected. */
+  async adminResetLink(uid:string,origin:string) {
+    const actor=(await this.user(true,['admin']))!;
+    const user=await this.one<Person>('SELECT * FROM users WHERE id=? AND space=?',uid,this.space);
+    if(!user) throw new AppError(404,'User not found.');
+    const token=randomToken(32);
+    await this.statement('INSERT INTO password_resets (id,space,user_id,token_hash,expires_at,created_at) VALUES (?,?,?,?,?,?)',id(),this.space,user.id,await sha256(token),this.now+RESET_TTL_MS,this.now).run();
+    await this.audit(actor.name,'password_reset_link_generated',user.name);
+    return {link:`${origin}/reset-password?token=${token}`,expiresAt:this.now+RESET_TTL_MS};
   }
   /**
    * Google sign-in is available to players only: staff and pitch owners keep
@@ -203,9 +274,10 @@ export class TurfService {
     const opens=Number(body.opens),closes=Number(body.closes);
     if(!Number.isInteger(opens)||!Number.isInteger(closes)||opens<0||closes>24||closes-opens<2) throw new AppError(400,'Opening hours must span at least two hours.');
     const description=typeof body.description==='string'&&body.description.trim().length>=20?body.description.trim().slice(0,600):'A newly listed pitch. Full details coming soon.';
+    const image=safeImageUrl(body.image_url);
     const fid=id();
     await this.db.batch([
-      this.statement("INSERT INTO fields (id,space,owner_id,name,subcity,woreda,sport,operator_id,address,description,format,price,peak_price,peak_start,opens,closes,amenities,rating,reviews,art,verified,active,approval_status) VALUES (?,?,?,?,?,?,'FOOTBALL',NULL,?,?,?,?,?,17,?,?,?,?,0,?,0,1,'pending_approval')",fid,this.space,user.id,name,subcity,woreda,address,description,format,body.price,body.peak_price,opens,closes,String(body.amenities??'Floodlights'),'0.0',Math.floor(Math.random()*6)),
+      this.statement("INSERT INTO fields (id,space,owner_id,name,subcity,woreda,sport,operator_id,address,description,format,price,peak_price,peak_start,opens,closes,amenities,rating,reviews,art,verified,active,approval_status,image_url) VALUES (?,?,?,?,?,?,'FOOTBALL',NULL,?,?,?,?,?,17,?,?,?,?,0,?,0,1,'pending_approval',?)",fid,this.space,user.id,name,subcity,woreda,address,description,format,body.price,body.peak_price,opens,closes,String(body.amenities??'Floodlights'),'0.0',Math.floor(Math.random()*6),image),
       this.audit(user.name,'pitch_submitted',name),
     ]);
     return {field:await this.field(fid)};
@@ -223,8 +295,9 @@ export class TurfService {
     if(f.owner_id!==user.id) throw new AppError(403,'You can only edit your own pitches.');
     const name=cleanText(body.name,3,60,'Pitch name'),description=cleanText(body.description,20,600,'Description');
     for(const value of [body.price,body.peak_price])if(!Number.isInteger(value)||value<100||value>20000)throw new AppError(400,'Hourly prices must be whole birr between 100 and 20,000.');
+    const image='image_url' in body?safeImageUrl(body.image_url):f.image_url??null;
     await this.db.batch([
-      this.statement('UPDATE fields SET name=?,description=?,price=?,peak_price=? WHERE id=?',name,description,body.price,body.peak_price,fid),
+      this.statement('UPDATE fields SET name=?,description=?,price=?,peak_price=?,image_url=? WHERE id=?',name,description,body.price,body.peak_price,image,fid),
       this.audit(user.name,'field_updated',name+' · Standard '+body.price+' ETB / Peak '+body.peak_price+' ETB'),
     ]);
     return {field:await this.field(fid)};
@@ -232,6 +305,30 @@ export class TurfService {
 
   // ---- availability & booking ----
   async expireHolds() { await this.statement("DELETE FROM slot_locks WHERE kind='hold' AND expires_at<=? AND field_id IN (SELECT id FROM fields WHERE space=?)",this.now,this.space).run(); }
+  /**
+   * Periodic housekeeping driven by the Cloudflare cron trigger. Releases
+   * expired holds, closes out games whose play window (kickoff + 75 minutes)
+   * has passed, and prunes session, reset, and rate-limit rows that can no
+   * longer be used.
+   */
+  async runScheduledMaintenance() {
+    const holds=await this.all<{id:string}>("SELECT l.id FROM slot_locks l JOIN fields f ON f.id=l.field_id WHERE l.kind='hold' AND l.expires_at<=? AND f.space=?",this.now,this.space);
+    const due=await this.all<{id:string;date:string;hour:number;checked_at:number|null;status:string}>("SELECT id,date,hour,checked_at,status FROM bookings WHERE space=? AND status IN ('confirmed','checked_in')",this.space);
+    const completed:string[]=[],noShow:string[]=[];
+    for(const b of due){
+      if(kickoff(b.date,b.hour)+75*60000>this.now)continue;
+      if(b.checked_at!==null)completed.push(b.id);else noShow.push(b.id);
+    }
+    const statements=[];
+    for(const h of holds)statements.push(this.statement("DELETE FROM slot_locks WHERE id=? AND kind='hold'",h.id));
+    for(const bid of completed)statements.push(this.statement("UPDATE bookings SET status='completed' WHERE id=? AND status IN ('confirmed','checked_in')",bid));
+    for(const bid of noShow)statements.push(this.statement("UPDATE bookings SET status='no_show' WHERE id=? AND status='confirmed'",bid));
+    statements.push(this.statement('DELETE FROM sessions WHERE space=? AND expires_at<=?',this.space,this.now));
+    statements.push(this.statement('DELETE FROM password_resets WHERE space=? AND (expires_at<=? OR used_at IS NOT NULL)',this.space,this.now));
+    statements.push(this.statement('DELETE FROM rate_limits WHERE expires_at<=?',this.now));
+    await this.db.batch(statements);
+    return {holds:holds.length,completed:completed.length,noShow:noShow.length};
+  }
   async availability(fid:string,date:string,user:Person|null=null) {
     const field=await this.field(fid);
     if(field.approval_status!=='active' && !(user && (user.role==='admin'||field.owner_id===user.id))) throw new AppError(404,'Pitch not found.');
@@ -404,6 +501,22 @@ export class TurfService {
     const note=typeof body.note==='string'?body.note.trim().slice(0,250):'';
     if(body.action==='approve') await this.db.batch([this.statement("UPDATE fields SET approval_status='active',verified=1,review_note=NULL WHERE id=?",fid),this.audit(user.name,'pitch_approved',f.name)]);
     else { if(note.length<3)throw new AppError(400,'Add a short reason for the rejection.'); await this.db.batch([this.statement("UPDATE fields SET approval_status='rejected',review_note=? WHERE id=?",note,fid),this.audit(user.name,'pitch_rejected',f.name+' · '+note)]); }
+    return {field:await this.field(fid)};
+  }
+  async assignOperator(fid:string,body:Row) {
+    const user=(await this.user(true,['admin']))!,f=await this.field(fid);
+    const raw=body.operator_id;
+    const operatorId=raw===undefined||raw===null||String(raw).trim()===''?null:String(raw);
+    let operatorName='Unassigned';
+    if(operatorId){
+      const operator=await this.one<Person>('SELECT * FROM users WHERE id=? AND space=? AND role=?',operatorId,this.space,'operator');
+      if(!operator)throw new AppError(400,'Choose an operator account from the list.');
+      operatorName=operator.name;
+    }
+    await this.db.batch([
+      this.statement('UPDATE fields SET operator_id=? WHERE id=?',operatorId,fid),
+      this.audit(user.name,'operator_assigned',f.name+' · '+operatorName),
+    ]);
     return {field:await this.field(fid)};
   }
   async setCommission(body:Row) {
