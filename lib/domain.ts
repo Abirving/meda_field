@@ -1,16 +1,12 @@
-export type Role = 'player' | 'owner' | 'admin' | 'operator' | 'woreda' | 'subcity';
-export interface Person { id:string; name:string; phone:string; role:Role; status:string; national_id:string; store_credit:number; subcity:string|null; woreda:string|null }
-export interface Pitch { id:string; owner_id:string; name:string; subcity:string; address:string; description:string; format:string; price:number; peak_price:number; peak_start:number; opens:number; closes:number; amenities:string; rating:string; reviews:number; art:number; verified:number; active:number; woreda:string; sport:string; operator_id:string|null }
-export interface Booking { id:string; user_id:string; field_id:string; date:string; hour:number; amount:number; credit_used:number; paid_amount:number; commission:number; status:string; payment_status:string; payment_method:string; team:string; reference:string; token:string; created_at:number; checked_at:number|null; field_name:string; subcity:string; art:number; format:string; player_name:string; phone:string; dispute_status?:string|null }
+export type Role = 'player' | 'owner' | 'operator' | 'admin';
+/** Every real account lives in one shared municipal space; isolation is per-user via session + user_id. */
+export const SPACE = 'meda-main';
+/** Where each role lands after signing in. Safe to use on the server. */
+export const dashboardRoute=(role:string)=>role==='owner'?'/owner':role==='admin'?'/admin':role==='operator'?'/ops':'/bookings';
+export interface Person { id:string; name:string; phone:string|null; email:string|null; role:Role; status:string; national_id:string|null; store_credit:number; subcity:string|null; woreda:string|null; profile_completed:number }
+export interface Pitch { id:string; owner_id:string; name:string; subcity:string; address:string; description:string; format:string; price:number; peak_price:number; peak_start:number; opens:number; closes:number; amenities:string; rating:string; reviews:number; art:number; verified:number; active:number; woreda:string; sport:string; operator_id:string|null; approval_status:string; review_note:string|null }
+export interface Booking { id:string; user_id:string; field_id:string; date:string; hour:number; amount:number; credit_used:number; paid_amount:number; commission:number; status:string; payment_status:string; payment_method:string; team:string; reference:string; token:string; created_at:number; checked_at:number|null; field_name:string; subcity:string; art:number; format:string; player_name:string; phone:string|null; dispute_status?:string|null }
 export interface Slot { hour:number; price:number; status:'available'|'booked'|'blocked'|'past'|'hold'; reason?:string }
-export const DEMO_ACCOUNTS = [
- {role:'player',name:'Abel Tadesse',phone:'+251911000001',national_id:'1000000001',email:'player@meda.test'},
- {role:'operator',name:'Bole Gatekeeper',phone:'+251911000006',national_id:'1000000006',email:'operator@meda.test'},
- {role:'woreda',name:'Woreda 03 Supervisor',phone:'+251911000007',national_id:'1000000007',email:'woreda@meda.test'},
- {role:'subcity',name:'Bole Supervisor',phone:'+251911000008',national_id:'1000000008',email:'subcity@meda.test'},
- {role:'admin',name:'Meda Operations',phone:'+251911000003',national_id:'1000000003',email:'admin@meda.test'},
- {role:'owner',name:'Hana Bekele',phone:'+251911000002',national_id:'1000000002',email:'owner@meda.test'},
-] as const;
 export const timeLabel=(hour:number)=>String(Math.floor(hour)).padStart(2,'0')+':'+String(Math.round((hour%1)*60)).padStart(2,'0');
 export const slotHours=(opens:number,closes:number)=>Array.from({length:Math.max(0,Math.floor(((closes-opens)*60-60)/75)+1)},(_,i)=>opens+i*1.25);
 export class AppError extends Error { status:number; constructor(status:number, message:string) { super(message); this.status=status; } }
@@ -44,3 +40,4 @@ export function cleanText(input:unknown,min:number,max:number,label:string) {
 }
 export function csvCell(value:unknown) { let s=String(value??''); if(/^[\s]*[=+@-]/.test(s))s="'"+s; return '"'+s.replaceAll('"','""')+'"'; }
 export async function sha256(value:string) { return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value)))).map(n=>n.toString(16).padStart(2,'0')).join(''); }
+export function randomToken(bytes=32) { const b=crypto.getRandomValues(new Uint8Array(bytes)); return btoa(String.fromCharCode(...b)).replaceAll('+','-').replaceAll('/','_').replaceAll('=',''); }

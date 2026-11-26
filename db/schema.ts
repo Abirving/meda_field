@@ -6,10 +6,27 @@ export const spaces = sqliteTable('spaces', {
 });
 export const users = sqliteTable('users', {
   id: text('id').primaryKey(), space: text('space').notNull().references(() => spaces.id),
-  phone: text('phone').notNull(), name: text('name').notNull(), role: text('role').notNull(),
+  phone: text('phone'), email: text('email'), passwordHash: text('password_hash'),
+  name: text('name').notNull(), role: text('role').notNull(),
   nationalId: text('national_id'), storeCredit: integer('store_credit').notNull().default(0), subcity: text('subcity'), woreda: text('woreda'),
+  googleSub: text('google_sub'), profileCompleted: integer('profile_completed').notNull().default(0),
   status: text('status').notNull().default('active'), createdAt: integer('created_at').notNull(),
-}, t => [uniqueIndex('users_phone_unique').on(t.space, t.phone), uniqueIndex('users_national_unique').on(t.space,t.nationalId)]);
+}, t => [uniqueIndex('users_phone_unique').on(t.space, t.phone), uniqueIndex('users_email_unique').on(t.space, t.email), uniqueIndex('users_national_unique').on(t.space,t.nationalId), uniqueIndex('users_google_unique').on(t.space,t.googleSub)]);
+export const sessions = sqliteTable('sessions', {
+  id: text('id').primaryKey(), space: text('space').notNull().references(() => spaces.id),
+  userId: text('user_id').notNull().references(() => users.id),
+  tokenHash: text('token_hash').notNull().unique(), expiresAt: integer('expires_at').notNull(),
+  createdAt: integer('created_at').notNull(),
+}, t => [index('sessions_user').on(t.userId), index('sessions_expiry').on(t.expiresAt)]);
+export const savedFields = sqliteTable('saved_fields', {
+  id: text('id').primaryKey(), space: text('space').notNull(),
+  userId: text('user_id').notNull().references(() => users.id),
+  fieldId: text('field_id').notNull().references(() => fields.id), createdAt: integer('created_at').notNull(),
+}, t => [uniqueIndex('one_save_per_field').on(t.userId, t.fieldId)]);
+export const rateLimits = sqliteTable('rate_limits', {
+  bucket: text('bucket').notNull(), key: text('key').notNull(),
+  count: integer('count').notNull().default(0), expiresAt: integer('expires_at').notNull(),
+}, t => [uniqueIndex('rate_limit_key').on(t.bucket, t.key)]);
 export const challenges = sqliteTable('challenges', {
   id: text('id').primaryKey(), space: text('space').notNull(), phone: text('phone').notNull(),
   codeHash: text('code_hash').notNull(), attempts: integer('attempts').notNull().default(0),
@@ -24,6 +41,7 @@ export const fields = sqliteTable('fields', {
   opens: integer('opens').notNull().default(6), closes: integer('closes').notNull().default(23),
   amenities: text('amenities').notNull(), rating: text('rating').notNull(), reviews: integer('reviews').notNull(),
   art: integer('art').notNull(), verified: integer('verified').notNull().default(1), active: integer('active').notNull().default(1),
+  approvalStatus: text('approval_status').notNull().default('pending_approval'), reviewNote: text('review_note'),
 });
 export const bookings = sqliteTable('bookings', {
   id: text('id').primaryKey(), space: text('space').notNull(), userId: text('user_id').notNull().references(() => users.id),

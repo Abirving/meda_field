@@ -9,8 +9,16 @@ export const prettyDate=(date:string,short=false)=>new Intl.DateTimeFormat('en-G
 export const statusLabel=(b:Booking)=>b.status==='confirmed'&&kickoff(b.date,b.hour)+3600000<Date.now()?'Completed':({confirmed:'Confirmed',checked_in:'Checked in',cancelled:'Cancelled',refunded:'Credited',payment_failed:'Payment failed'}[b.status]??b.status);
 export async function api(path:string,body?:unknown){
   const response=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers:body===undefined?{}:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
-  const data=await response.json() as any;
-  if(!response.ok)throw new Error(data.error??'The request failed. Please try again.');
+  // Read the body as text first so a non-JSON error page still yields a useful
+  // message instead of a JSON parse error masking the real failure.
+  const text=await response.text();
+  let data:any=null;
+  if(text){try{data=JSON.parse(text);}catch{data=null;}}
+  if(!response.ok){
+    if(data?.error)throw new Error(data.error);
+    const raw=text.trim();
+    throw new Error(raw?`Request failed (${response.status}): ${raw.length>300?raw.slice(0,300)+'…':raw}`:`The request failed. Please try again. (${response.status})`);
+  }
   return data;
 }
 export function Modal({title,kicker,children,onClose,wide=false}:{title:string;kicker?:string;children:ReactNode;onClose:()=>void;wide?:boolean}){
@@ -31,5 +39,5 @@ export function BookingTable({bookings,onTicket}:{bookings:Booking[];onTicket?:(
 }
 export function TicketContent({booking,onCopy}:{booking:Booking;onCopy:(s:string)=>void}){
  const valid=['confirmed','checked_in'].includes(booking.status);
- return <><div className="ticket-banner"><img src={'/assets/pitch-'+booking.art+'.svg'} alt="Illustrated football pitch"/><div><span className="eyebrow">YOUR MATCHDAY PASS</span><h3>{booking.field_name}</h3><p><MapPin size={13}/>{booking.subcity}, Addis Ababa</p></div></div><div className="ticket-body"><Badge booking={booking}/><div className="ticket-details"><div><CalendarDays/><span>Date<strong>{prettyDate(booking.date,true)}</strong></span></div><div><Clock3/><span>Kickoff · EAT<strong>{hourLabel(booking.hour)} – {hourLabel(booking.hour+1)}</strong></span></div></div><div className="ticket-code">{valid?<img src={'/api/bookings/'+booking.id+'/qr'} alt={'QR entry pass for '+booking.reference} width="180" height="180"/>:<Ticket size={60}/>}<strong>{booking.reference}</strong><p>{valid?'Show this pass to the gatekeeper when you arrive.':'This booking does not have an active entry pass.'}</p></div><div className="receipt-line"><span>Team</span><strong>{booking.team}</strong></div><div className="receipt-line"><span>Payment</span><strong>{booking.payment_status.replaceAll('_',' ')}</strong></div><div className="receipt-line total"><span>Total</span><strong>ETB {money(booking.amount)}</strong></div><p className="notice"><ShieldCheck size={17}/>Sandbox pass · No real reservation or payment.</p>{valid&&<div className="button-row"><a className="button secondary" href={'/api/bookings/'+booking.id+'/qr'} download={booking.reference+'.svg'}>Download QR</a><button className="button primary" onClick={()=>onCopy(booking.token)}>Copy entry code</button></div>}</div></>;
+ return <><div className="ticket-banner"><img src={'/assets/pitch-'+booking.art+'.svg'} alt="Illustrated football pitch"/><div><span className="eyebrow">YOUR MATCHDAY PASS</span><h3>{booking.field_name}</h3><p><MapPin size={13}/>{booking.subcity}, Addis Ababa</p></div></div><div className="ticket-body"><Badge booking={booking}/><div className="ticket-details"><div><CalendarDays/><span>Date<strong>{prettyDate(booking.date,true)}</strong></span></div><div><Clock3/><span>Kickoff · EAT<strong>{hourLabel(booking.hour)} – {hourLabel(booking.hour+1)}</strong></span></div></div><div className="ticket-code">{valid?<img src={'/api/bookings/'+booking.id+'/qr'} alt={'QR entry pass for '+booking.reference} width="180" height="180"/>:<Ticket size={60}/>}<strong>{booking.reference}</strong><p>{valid?'Show this pass to the gatekeeper when you arrive.':'This booking does not have an active entry pass.'}</p></div><div className="receipt-line"><span>Team</span><strong>{booking.team}</strong></div><div className="receipt-line"><span>Payment</span><strong>{booking.payment_status==='paid'?'Paid · pay at venue / test payment':booking.payment_status.replaceAll('_',' ')}</strong></div><div className="receipt-line total"><span>Total</span><strong>ETB {money(booking.amount)}</strong></div><p className="notice"><ShieldCheck size={17}/>Pay at Venue / Test Payment · Telebirr sandbox until live keys are added. No real charge is collected.</p>{valid&&<div className="button-row"><a className="button secondary" href={'/api/bookings/'+booking.id+'/qr'} download={booking.reference+'.svg'}>Download QR</a><button className="button primary" onClick={()=>onCopy(booking.token)}>Copy entry code</button></div>}</div></>;
 }
