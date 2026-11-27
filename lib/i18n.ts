@@ -6,14 +6,11 @@
  * server can render the same language on the first paint and avoid a flash.
  */
 import {createContext,createElement,useContext,useState,type ReactNode} from 'react';
+import {LANGS,LANG_COOKIE,LANG_STORAGE,LANG_MAX_AGE,type Lang} from './i18n-shared.ts';
 
-export type Lang='en'|'am';
-/** Label shown in the header toggle: `EN | አማርኛ`. */
-export const LANGS:ReadonlyArray<{id:Lang;label:string}>=[{id:'en',label:'EN'},{id:'am',label:'አማርኛ'}];
-export const LANG_COOKIE='mp_lang';
-export const LANG_STORAGE='mp_lang';
-/** One year, in seconds — long enough to feel permanent. */
-const LANG_MAX_AGE=60*60*24*365;
+// Re-export the server-safe constants so client components keep importing
+// everything they need from this single module.
+export {LANGS,LANG_COOKIE,LANG_STORAGE,type Lang} from './i18n-shared.ts';
 
 const en={
   // Navigation

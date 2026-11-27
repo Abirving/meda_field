@@ -1,6 +1,6 @@
 import {headers} from 'next/headers';
 import {parseCookies} from './auth.ts';
-import {LANG_COOKIE,type Lang} from './i18n.ts';
+import {LANG_COOKIE,type Lang} from './i18n-shared.ts';
 
 /**
  * Resolves the visitor's language during server rendering from the `mp_lang`
